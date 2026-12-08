@@ -1,4 +1,5 @@
-import { Body, Controller, Post } from '@nestjs/common';
+import { Body, Controller, Post, UseGuards } from '@nestjs/common';
+import { ApiTokenGuard } from '../../common/api-token.guard.js';
 import {
   AiService,
   type ContentMediaType,
@@ -11,6 +12,7 @@ interface GenerateContentBody {
 }
 
 @Controller('ai')
+@UseGuards(ApiTokenGuard)
 export class AiController {
   constructor(private readonly aiService: AiService) {}
 

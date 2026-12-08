@@ -1,6 +1,6 @@
 import { ExecutionContext, UnauthorizedException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { SchedulerTriggerGuard } from './scheduler-trigger.guard.js';
+import { ApiTokenGuard } from './api-token.guard.js';
 
 function createContext(
   headers: Record<string, string> = {},
@@ -12,15 +12,15 @@ function createContext(
   } as unknown as ExecutionContext;
 }
 
-function createGuard(token?: string): SchedulerTriggerGuard {
+function createGuard(token?: string): ApiTokenGuard {
   const configService = {
     get: () => token,
   } as unknown as ConfigService;
 
-  return new SchedulerTriggerGuard(configService);
+  return new ApiTokenGuard(configService);
 }
 
-describe('SchedulerTriggerGuard', () => {
+describe('ApiTokenGuard', () => {
   it('allows requests when no token is configured', () => {
     const guard = createGuard();
 

@@ -1,4 +1,5 @@
-import { Body, Controller, Post } from '@nestjs/common';
+import { Body, Controller, Post, UseGuards } from '@nestjs/common';
+import { ApiTokenGuard } from '../../common/api-token.guard.js';
 import { ensurePlayStoreCta } from '../../common/caption-cta.js';
 import {
   MediaService,
@@ -30,6 +31,7 @@ const MEDIA_TYPE_BY_ASSET_TYPE: Record<
 };
 
 @Controller('instagram')
+@UseGuards(ApiTokenGuard)
 export class InstagramController {
   constructor(
     private readonly instagramService: InstagramService,
@@ -67,32 +69,39 @@ export class InstagramController {
       mediaType,
       process.env.PLAYSTORE_APP_URL,
     );
-    const asset = await this.mediaService.selectNextContentAsset(
-      type,
-      expectedKind,
-    );
+    const asset = await this.mediaService.selectContentAsset(type, expectedKind);
 
     let mediaId: string;
 
-    switch (type) {
-      case 'posts':
-        mediaId = await this.instagramService.publishPhoto(
-          asset.publicUrl,
-          caption,
-        );
-        break;
-      case 'reels':
-        mediaId = await this.instagramService.publishReels(
-          asset.publicUrl,
-          caption,
-        );
-        break;
-      case 'stories':
-        mediaId = await this.instagramService.publishStory(
-          asset.publicUrl,
-          caption,
-        );
-        break;
+    try {
+      switch (type) {
+        case 'posts':
+          mediaId = await this.instagramService.publishPhoto(
+            asset.publicUrl,
+            caption,
+          );
+          break;
+        case 'reels':
+          mediaId = await this.instagramService.publishReels(
+            asset.publicUrl,
+            caption,
+          );
+          break;
+        case 'stories':
+          mediaId = await this.instagramService.publishStory(
+            asset.publicUrl,
+            caption,
+          );
+          break;
+      }
+
+      await this.mediaService.commitContentAsset(type, asset.sourceFileName);
+    } catch (error) {
+      await this.mediaService
+        .releaseContentAsset(type, asset.sourceFileName)
+        .catch(() => undefined);
+
+      throw error;
     }
 
     return {

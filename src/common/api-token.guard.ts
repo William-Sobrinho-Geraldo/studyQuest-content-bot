@@ -9,14 +9,15 @@ import { ConfigService } from '@nestjs/config';
 import type { Request } from 'express';
 
 const TOKEN_HEADER = 'x-scheduler-token';
+const TOKEN_ENV = 'SCHEDULER_TRIGGER_TOKEN';
 
 @Injectable()
-export class SchedulerTriggerGuard implements CanActivate {
+export class ApiTokenGuard implements CanActivate {
   constructor(private readonly configService: ConfigService) {}
 
   canActivate(context: ExecutionContext): boolean {
     const expectedToken = this.configService
-      .get<string>('SCHEDULER_TRIGGER_TOKEN')
+      .get<string>(TOKEN_ENV)
       ?.trim();
 
     if (!expectedToken) {
@@ -30,7 +31,7 @@ export class SchedulerTriggerGuard implements CanActivate {
       : headerValue;
 
     if (!providedToken || !this.matches(providedToken, expectedToken)) {
-      throw new UnauthorizedException('Invalid scheduler trigger token.');
+      throw new UnauthorizedException('Invalid API token.');
     }
 
     return true;

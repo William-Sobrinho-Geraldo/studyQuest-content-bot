@@ -14,17 +14,28 @@ import {
   type ContentAssetKind,
   type ContentAssetType,
 } from '../media/media.service.js';
+import {
+  SLOT_DEFINITIONS,
+  buildManualSlotKey,
+  buildSlotKey,
+  getSlotDefinition,
+  resolveSlotName,
+  toCronExpression,
+  type ScheduledPublicationType,
+} from './slot-key.js';
+import { SlotRegistry, type SlotRecord } from './slot-registry.service.js';
 
-export type ScheduledPublicationType = 'post' | 'reels' | 'stories';
 export type PublishedMediaType = 'POST' | 'REELS' | 'STORY';
+export type SchedulerTriggerOutcome = 'published' | 'skipped';
 
-export interface ManualPublishResult {
-  success: true;
-  mediaType: PublishedMediaType;
-  topic: string;
-  caption: string;
-  mediaId: string;
-  publishedAt: string;
+export interface SchedulerTriggerResponse {
+  outcome: SchedulerTriggerOutcome;
+  reason?: 'already_published' | 'in_progress';
+  slot: string;
+  type: PublishedMediaType;
+  mediaId?: string;
+  publishedAt?: string;
+  durationMs?: number;
 }
 
 interface ScheduledPublicationContent {
@@ -32,6 +43,14 @@ interface ScheduledPublicationContent {
   imageUrl?: string;
   videoUrl?: string;
   caption: string;
+}
+
+interface PublishResult {
+  mediaType: PublishedMediaType;
+  topic: string;
+  caption: string;
+  mediaId: string;
+  publishedAt: string;
 }
 
 const DEFAULT_POST_CAPTION =
@@ -53,39 +72,35 @@ interface CronJobDefinition {
 
 type RegisteredCronJob = ReturnType<SchedulerRegistry['getCronJob']>;
 
-const CRON_JOBS = {
-  storyMorning: {
-    name: 'story-morning',
-    type: 'stories',
-    label: 'STORY da manhã',
-    schedule: '08:00',
-    expression: '0 0 8 * * *',
+const CRON_JOBS: Record<string, CronJobDefinition> = SLOT_DEFINITIONS.reduce(
+  (acc, slot) => {
+    acc[slot.key] = {
+      name: slot.name,
+      type: slot.type,
+      label: slot.label,
+      schedule: slot.time,
+      expression: toCronExpression(slot.time),
+    };
+
+    return acc;
   },
-  postLunch: {
-    name: 'post-lunch',
-    type: 'post',
-    label: 'POST do almoço',
-    schedule: '12:30',
-    expression: '0 30 12 * * *',
-  },
-  storyAfternoon: {
-    name: 'story-afternoon',
-    type: 'stories',
-    label: 'STORY do fim de tarde',
-    schedule: '18:30',
-    expression: '0 30 18 * * *',
-  },
-  postEvening: {
-    name: 'post-evening',
-    type: 'post',
-    label: 'POST da noite',
-    schedule: '20:30',
-    expression: '0 30 20 * * *',
-  },
-} as const satisfies Record<string, CronJobDefinition>;
+  {} as Record<string, CronJobDefinition>,
+);
 
 const CRON_JOB_DEFINITIONS: readonly CronJobDefinition[] =
   Object.values(CRON_JOBS);
+
+class StageError extends Error {
+  readonly stage: string;
+  readonly originalError: unknown;
+
+  constructor(stage: string, originalError: unknown) {
+    super(originalError instanceof Error ? originalError.message : String(originalError));
+    this.name = 'StageError';
+    this.stage = stage;
+    this.originalError = originalError;
+  }
+}
 
 @Injectable()
 export class SchedulerService
@@ -98,6 +113,7 @@ export class SchedulerService
     private readonly aiService: AiService,
     private readonly mediaService: MediaService,
     private readonly schedulerRegistry: SchedulerRegistry,
+    private readonly slotRegistry: SlotRegistry,
   ) {}
 
   onApplicationBootstrap(): void {
@@ -189,63 +205,238 @@ export class SchedulerService
     await this.runScheduledPublication(CRON_JOBS.postEvening);
   }
 
+  /**
+   * Manual/external trigger entrypoint. `explicitSlot` is one of the slot
+   * names (e.g. "post-lunch") and pins the idempotency key to that slot.
+   */
   async triggerManualPublish(
     type: ScheduledPublicationType | string,
-  ): Promise<ManualPublishResult> {
+    explicitSlot?: string,
+  ): Promise<SchedulerTriggerResponse> {
     const publicationType = this.normalizeType(type);
-    const startedAtMs = Date.now();
 
-    this.logger.log(
-      `🚀 [MANUAL] Disparando publicação de ${publicationType.toUpperCase()}...`,
+    if (explicitSlot) {
+      const slot = getSlotDefinition(explicitSlot);
+
+      if (!slot || slot.type !== publicationType) {
+        throw new BadRequestException(
+          `Slot "${explicitSlot}" is not valid for type "${publicationType}".`,
+        );
+      }
+
+      return this.runSlotIfNeeded(
+        slot.name,
+        publicationType,
+        buildSlotKey(slot.name),
+        'manual',
+      );
+    }
+
+    const slotName = resolveSlotName(publicationType);
+    const slotKey = slotName
+      ? buildSlotKey(slotName)
+      : buildManualSlotKey(publicationType);
+
+    return this.runSlotIfNeeded(
+      slotName ?? 'manual',
+      publicationType,
+      slotKey,
+      'manual',
     );
+  }
 
-    const result = await this.publish(publicationType);
-
-    this.logger.log(
-      `✅ [MANUAL] Publicação de ${publicationType.toUpperCase()} concluída (durationMs=${Date.now() - startedAtMs}, mediaId: ${result.mediaId}, topic: "${result.topic}").`,
-    );
-
-    return result;
+  getStatus(limit?: number): {
+    history: SlotRecord[];
+    completed: number;
+    inFlight: number;
+  } {
+    return {
+      history: this.slotRegistry.getHistory(limit),
+      completed: this.slotRegistry.getCompletedCount(),
+      inFlight: this.slotRegistry.getInFlightCount(),
+    };
   }
 
   private async runScheduledPublication(
     job: CronJobDefinition,
   ): Promise<void> {
-    const startedAt = new Date();
-    const startedAtMs = Date.now();
-
-    this.logger.log(
-      `⏰ [CRON:FIRE] job=${job.name} type=${this.toPublishedMediaType(job.type)} label="${job.label}" firedAt=${this.formatSaoPauloDate(startedAt)}`,
-    );
-
     try {
-      const result = await this.publish(job.type);
-
-      this.logger.log(
-        `✅ [CRON:DONE] job=${job.name} type=${result.mediaType} durationMs=${Date.now() - startedAtMs} mediaId=${result.mediaId} topic="${result.topic}"`,
+      await this.runSlotIfNeeded(
+        job.name,
+        job.type,
+        buildSlotKey(job.name),
+        'cron',
       );
-    } catch (error) {
-      this.logger.error(
-        `❌ [CRON:ERROR] job=${job.name} type=${this.toPublishedMediaType(job.type)} durationMs=${Date.now() - startedAtMs} message="${this.getErrorMessage(error)}"`,
-        error instanceof Error ? error.stack : undefined,
-      );
+    } catch {
+      // The failure is already logged inside runSlotIfNeeded. Cron handlers
+      // must never surface errors as unhandled rejections.
     }
   }
 
-  private async publish(
+  private async runSlotIfNeeded(
+    slotName: string,
     type: ScheduledPublicationType,
-  ): Promise<ManualPublishResult> {
-    const content = await this.generateContent(type);
-    const mediaId = await this.publishToInstagram(type, content);
+    slotKey: string,
+    source: 'cron' | 'manual',
+  ): Promise<SchedulerTriggerResponse> {
+    const startedAt = new Date();
+    const startedAtMs = Date.now();
+    const mediaType = this.toPublishedMediaType(type);
 
-    return {
-      success: true,
-      mediaType: this.toPublishedMediaType(type),
-      topic: content.topic,
-      caption: content.caption,
-      mediaId,
-      publishedAt: new Date().toISOString(),
-    };
+    if (this.slotRegistry.isCompleted(slotKey)) {
+      this.slotRegistry.record({
+        slotKey,
+        slotName,
+        type: mediaType,
+        outcome: 'skipped:already',
+        startedAt: startedAt.toISOString(),
+        finishedAt: startedAt.toISOString(),
+      });
+      this.logger.log(
+        `⏭️ [SLOT] skipped slot=${slotName} key=${slotKey} reason=already_published`,
+      );
+
+      return {
+        outcome: 'skipped',
+        reason: 'already_published',
+        slot: slotName,
+        type: mediaType,
+      };
+    }
+
+    if (!this.slotRegistry.acquire(slotKey)) {
+      this.slotRegistry.record({
+        slotKey,
+        slotName,
+        type: mediaType,
+        outcome: 'skipped:in_progress',
+        startedAt: startedAt.toISOString(),
+        finishedAt: startedAt.toISOString(),
+      });
+      this.logger.warn(
+        `⏳ [SLOT] skipped slot=${slotName} key=${slotKey} reason=in_progress`,
+      );
+
+      return {
+        outcome: 'skipped',
+        reason: 'in_progress',
+        slot: slotName,
+        type: mediaType,
+      };
+    }
+
+    try {
+      this.logger.log(
+        `🚀 [SLOT] start slot=${slotName} type=${mediaType} source=${source} key=${slotKey}`,
+      );
+
+      const result = await this.publish(type);
+      const finishedAt = new Date();
+      const durationMs = Date.now() - startedAtMs;
+
+      this.slotRegistry.markCompleted({
+        slotKey,
+        slotName,
+        type: mediaType,
+        outcome: 'published',
+        mediaId: result.mediaId,
+        startedAt: startedAt.toISOString(),
+        finishedAt: finishedAt.toISOString(),
+        durationMs,
+      });
+
+      this.logger.log(
+        `✅ [SLOT] published slot=${slotName} type=${mediaType} mediaId=${result.mediaId} topic="${result.topic}" durationMs=${durationMs}`,
+      );
+
+      return {
+        outcome: 'published',
+        slot: slotName,
+        type: mediaType,
+        mediaId: result.mediaId,
+        publishedAt: result.publishedAt,
+        durationMs,
+      };
+    } catch (error) {
+      const stage = error instanceof StageError ? error.stage : 'unknown';
+      const message = error instanceof Error ? error.message : String(error);
+
+      this.slotRegistry.record({
+        slotKey,
+        slotName,
+        type: mediaType,
+        outcome: 'failed',
+        errorStage: stage,
+        message,
+        startedAt: startedAt.toISOString(),
+        finishedAt: new Date().toISOString(),
+        durationMs: Date.now() - startedAtMs,
+      });
+
+      this.logger.error(
+        `❌ [SLOT] failed slot=${slotName} type=${mediaType} stage=${stage} message="${message}"`,
+      );
+
+      throw error instanceof StageError ? error.originalError : error;
+    } finally {
+      this.slotRegistry.release(slotKey);
+    }
+  }
+
+  private async publish(type: ScheduledPublicationType): Promise<PublishResult> {
+    return this.withStage('gemini', async () => {
+      const plan = await this.aiService.generateContentPlan(
+        undefined,
+        this.toContentMediaType(type),
+      );
+      const topic = plan.topic?.trim() || 'Conteúdo StudyQuest';
+      const caption = ensurePlayStoreCta(
+        plan.caption?.trim() || this.getDefaultCaption(type),
+        this.toContentMediaType(type),
+        process.env.PLAYSTORE_APP_URL,
+      );
+
+      return this.withStage('media', async () => {
+        const assetType = this.toContentAssetType(type);
+        const assetKind = this.toContentAssetKind(type);
+        const asset = await this.mediaService.selectContentAsset(
+          assetType,
+          assetKind,
+        );
+
+        const content: ScheduledPublicationContent =
+          type === 'reels'
+            ? { topic, caption, videoUrl: asset.publicUrl }
+            : { topic, caption, imageUrl: asset.publicUrl };
+
+        try {
+          const mediaId = await this.withStage('instagram', () =>
+            this.publishToInstagram(type, content),
+          );
+
+          await this.withStage('media.commit', () =>
+            this.mediaService.commitContentAsset(
+              assetType,
+              asset.sourceFileName,
+            ),
+          );
+
+          return {
+            mediaType: this.toPublishedMediaType(type),
+            topic,
+            caption,
+            mediaId,
+            publishedAt: new Date().toISOString(),
+          };
+        } catch (error) {
+          await this.mediaService
+            .releaseContentAsset(assetType, asset.sourceFileName)
+            .catch(() => undefined);
+
+          throw error;
+        }
+      });
+    });
   }
 
   private async publishToInstagram(
@@ -271,37 +462,19 @@ export class SchedulerService
     }
   }
 
-  private async generateContent(
-    type: ScheduledPublicationType,
-  ): Promise<ScheduledPublicationContent> {
-    const plan = await this.aiService.generateContentPlan(
-      undefined,
-      this.toContentMediaType(type),
-    );
-    const topic = plan.topic?.trim() || 'Conteúdo StudyQuest';
-    const caption = ensurePlayStoreCta(
-      plan.caption?.trim() || this.getDefaultCaption(type),
-      this.toContentMediaType(type),
-      process.env.PLAYSTORE_APP_URL,
-    );
-    const selectedAsset = await this.mediaService.selectNextContentAsset(
-      this.toContentAssetType(type),
-      this.toContentAssetKind(type),
-    );
+  private async withStage<T>(
+    stage: string,
+    task: () => Promise<T>,
+  ): Promise<T> {
+    try {
+      return await task();
+    } catch (error) {
+      if (error instanceof StageError) {
+        throw error;
+      }
 
-    if (type === 'reels') {
-      return {
-        topic,
-        caption,
-        videoUrl: selectedAsset.publicUrl,
-      };
+      throw new StageError(stage, error);
     }
-
-    return {
-      topic,
-      caption,
-      imageUrl: selectedAsset.publicUrl,
-    };
   }
 
   private toContentAssetType(
@@ -406,9 +579,5 @@ export class SchedulerService
     }).format(date);
 
     return `${date.toISOString()} (${localTime} ${CRON_TIME_ZONE})`;
-  }
-
-  private getErrorMessage(error: unknown): string {
-    return error instanceof Error ? error.message : String(error);
   }
 }

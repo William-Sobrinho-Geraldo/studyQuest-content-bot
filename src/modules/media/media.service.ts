@@ -7,7 +7,6 @@ import {
   readdir,
   readFile,
   rename,
-  unlink,
 } from 'node:fs/promises';
 import { extname, isAbsolute, join, resolve } from 'node:path';
 import {
@@ -121,12 +120,23 @@ export class MediaService {
   private readonly contentDir = resolveContentAssetsDir();
   private readonly generatedDir = resolveGeneratedImagesDir();
   private selectionQueue: Promise<unknown> = Promise.resolve();
+  /**
+   * Source file names reserved by a selection but not yet consumed (renamed to
+   * `_used`). Scoped per type to avoid collisions between folders that share
+   * file names (e.g. posts/1.png vs stories/1.png).
+   */
+  private readonly reservedSourceFiles = new Set<string>();
 
   constructor(private readonly configService: ConfigService) {
     this.logger.log(`Content assets directory resolved to "${this.contentDir}".`);
   }
 
-  async selectNextContentAsset(
+  /**
+   * Selects the next eligible asset and copies it to the public directory,
+   * but does NOT mark it as used. Callers must later call
+   * `commitContentAsset` (on success) or `releaseContentAsset` (on failure).
+   */
+  async selectContentAsset(
     type: ContentAssetType,
     expectedKind?: ContentAssetKind,
   ): Promise<SelectedContentAsset> {
@@ -134,7 +144,7 @@ export class MediaService {
 
     return this.runExclusive(async () => {
       try {
-        return await this.selectAndConsumeContentAsset(
+        return await this.selectAndCopyContentAsset(
           type,
           allowedExtensions,
           expectedKind,
@@ -155,7 +165,50 @@ export class MediaService {
     });
   }
 
-  private async selectAndConsumeContentAsset(
+  /**
+   * Marks a previously selected asset as used (renames it to `_used`). Must be
+   * called only after the publication succeeded.
+   */
+  async commitContentAsset(
+    type: ContentAssetType,
+    sourceFileName: string,
+  ): Promise<void> {
+    return this.runExclusive(async () => {
+      try {
+        await this.markContentAssetAsUsed(type, sourceFileName);
+      } catch (error) {
+        if (error instanceof HttpException) {
+          throw error;
+        }
+
+        this.logger.error(
+          `Failed to mark content asset "${sourceFileName}" (${type}) as used: ${this.getErrorMessage(error)}`,
+        );
+
+        throw new ServiceUnavailableException(
+          `Falha ao marcar o arquivo "${sourceFileName}" de ${type} como utilizado: ${this.getErrorMessage(error)}`,
+        );
+      }
+    });
+  }
+
+  /**
+   * Releases a reservation without consuming the asset, keeping it eligible for
+   * the next attempt. Safe to call even after `commitContentAsset`.
+   */
+  async releaseContentAsset(
+    type: ContentAssetType,
+    sourceFileName: string,
+  ): Promise<void> {
+    return this.runExclusive(async () => {
+      this.reservedSourceFiles.delete(this.reserveKey(type, sourceFileName));
+      this.logger.warn(
+        `Released content asset "${sourceFileName}" (${type}) without consuming it.`,
+      );
+    });
+  }
+
+  private async selectAndCopyContentAsset(
     type: ContentAssetType,
     allowedExtensions: Set<string>,
     expectedKind?: ContentAssetKind,
@@ -166,6 +219,7 @@ export class MediaService {
 
     let sourceFileName = await this.findNextEligibleContentFile(
       typeDir,
+      type,
       allowedExtensions,
     );
 
@@ -179,6 +233,7 @@ export class MediaService {
       storyReset = await this.resetStoryAssetCycle(typeDir);
       sourceFileName = await this.findNextEligibleContentFile(
         typeDir,
+        type,
         allowedExtensions,
       );
     }
@@ -203,12 +258,6 @@ export class MediaService {
     const extension = extname(sourceFileName).toLowerCase();
     const mimeType = MIME_TYPES_BY_EXTENSION[extension] ?? 'image/png';
     const kind = this.getAssetKind(extension);
-    const usedFileName = await this.buildUsedFileName(
-      typeDir,
-      sourceFileName,
-      extension,
-    );
-    const usedFilePath = join(typeDir, usedFileName);
     const publicFileName = `studyquest-${type}-${Date.now()}-${randomUUID().slice(0, 8)}${extension}`;
     const publicFilePath = join(this.generatedDir, publicFileName);
     const base64 =
@@ -219,20 +268,12 @@ export class MediaService {
     await mkdir(this.generatedDir, { recursive: true });
     await copyFile(sourcePath, publicFilePath);
 
-    try {
-      await rename(sourcePath, usedFilePath);
-    } catch (error) {
-      await unlink(publicFilePath).catch(() => undefined);
-
-      throw new ServiceUnavailableException(
-        `Falha ao marcar o arquivo "${sourceFileName}" de ${type} como utilizado: ${this.getErrorMessage(error)}`,
-      );
-    }
+    this.reservedSourceFiles.add(this.reserveKey(type, sourceFileName));
 
     const publicPath = `/public/generated/${publicFileName}`;
 
     this.logger.log(
-      `Local ${kind} asset "${sourceFileName}" selected from "${type}" and marked as "${usedFileName}": ${publicPath}`,
+      `Local ${kind} asset "${sourceFileName}" selected from "${type}" and copied to "${publicPath}" (reserved, not yet consumed).`,
     );
 
     return {
@@ -246,6 +287,35 @@ export class MediaService {
       base64,
       dataUri: base64 ? `data:${mimeType};base64,${base64}` : undefined,
     };
+  }
+
+  private async markContentAssetAsUsed(
+    type: ContentAssetType,
+    sourceFileName: string,
+  ): Promise<void> {
+    const typeDir = join(this.contentDir, type);
+    const extension = extname(sourceFileName).toLowerCase();
+    const usedFileName = await this.buildUsedFileName(
+      typeDir,
+      sourceFileName,
+      extension,
+    );
+    const sourcePath = join(typeDir, sourceFileName);
+    const usedFilePath = join(typeDir, usedFileName);
+
+    try {
+      await rename(sourcePath, usedFilePath);
+    } catch (error) {
+      throw new ServiceUnavailableException(
+        `Falha ao marcar o arquivo "${sourceFileName}" de ${type} como utilizado: ${this.getErrorMessage(error)}`,
+      );
+    } finally {
+      this.reservedSourceFiles.delete(this.reserveKey(type, sourceFileName));
+    }
+
+    this.logger.log(
+      `Local asset "${sourceFileName}" (${type}) marked as "${usedFileName}".`,
+    );
   }
 
   private getAllowedExtensions(
@@ -343,6 +413,7 @@ export class MediaService {
 
   private async findNextEligibleContentFile(
     typeDir: string,
+    type: ContentAssetType,
     allowedExtensions: Set<string>,
   ): Promise<string | null> {
     const entries = await readdir(typeDir, { withFileTypes: true });
@@ -353,6 +424,10 @@ export class MediaService {
         allowedExtensions.has(extname(fileName).toLowerCase()),
       )
       .filter((fileName) => !USED_FILE_PATTERN.test(fileName))
+      .filter(
+        (fileName) =>
+          !this.reservedSourceFiles.has(this.reserveKey(type, fileName)),
+      )
       .sort(NATURAL_FILE_NAME_COLLATOR.compare);
 
     return eligibleFiles[0] ?? null;
@@ -380,6 +455,10 @@ export class MediaService {
 
   private getAssetKind(extension: string): ContentAssetKind {
     return VIDEO_EXTENSIONS.has(extension) ? 'video' : 'image';
+  }
+
+  private reserveKey(type: ContentAssetType, fileName: string): string {
+    return `${type}::${fileName}`;
   }
 
   private async pathExists(path: string): Promise<boolean> {
