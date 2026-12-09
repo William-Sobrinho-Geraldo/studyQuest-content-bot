@@ -21,6 +21,9 @@ out/
 public/generated/*
 !public/generated/.gitkeep
 
+# Durable "used" asset manifest (runtime state, not source-controlled)
+**/.used-manifest.json
+
 # Logs
 logs/
 *.log

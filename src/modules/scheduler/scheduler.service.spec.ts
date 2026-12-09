@@ -1,4 +1,4 @@
-import { BadGatewayException } from '@nestjs/common';
+import { BadGatewayException, ServiceUnavailableException } from '@nestjs/common';
 import { SchedulerService } from './scheduler.service.js';
 import { SlotRegistry } from './slot-registry.service.js';
 
@@ -111,5 +111,73 @@ describe('SchedulerService slot idempotency', () => {
     const status = service.getStatus();
     expect(status.completed).toBe(1);
     expect(status.history[0].outcome).toBe('published');
+  });
+});
+
+describe('SchedulerService story asset handling', () => {
+  it('commits the selected story asset after publishing', async () => {
+    const { service, mediaService } = makeService();
+
+    await service.triggerManualPublish('stories', 'story-morning');
+
+    expect(mediaService.selectContentAsset).toHaveBeenCalledWith(
+      'stories',
+      'image',
+    );
+    expect(mediaService.commitContentAsset).toHaveBeenCalledWith(
+      'stories',
+      '1.png',
+    );
+    expect(mediaService.releaseContentAsset).not.toHaveBeenCalled();
+  });
+
+  it('does not release the asset when commit fails after a successful publish', async () => {
+    const { service, mediaService } = makeService();
+    mediaService.commitContentAsset.mockRejectedValueOnce(
+      new ServiceUnavailableException('boom'),
+    );
+
+    await expect(
+      service.triggerManualPublish('stories', 'story-morning'),
+    ).rejects.toThrow();
+
+    expect(mediaService.releaseContentAsset).not.toHaveBeenCalled();
+    expect(mediaService.commitContentAsset).toHaveBeenCalledTimes(1);
+  });
+
+  it('publishes the two daily story slots using distinct assets', async () => {
+    const { service, mediaService } = makeService();
+    mediaService.selectContentAsset
+      .mockResolvedValueOnce({
+        sourceFileName: '6.png',
+        publicUrl: 'http://localhost:3000/public/generated/6.png',
+      })
+      .mockResolvedValueOnce({
+        sourceFileName: '7.png',
+        publicUrl: 'http://localhost:3000/public/generated/7.png',
+      });
+
+    const morning = await service.triggerManualPublish(
+      'stories',
+      'story-morning',
+    );
+    const afternoon = await service.triggerManualPublish(
+      'stories',
+      'story-afternoon',
+    );
+
+    expect(morning.outcome).toBe('published');
+    expect(afternoon.outcome).toBe('published');
+
+    expect(mediaService.commitContentAsset).toHaveBeenNthCalledWith(
+      1,
+      'stories',
+      '6.png',
+    );
+    expect(mediaService.commitContentAsset).toHaveBeenNthCalledWith(
+      2,
+      'stories',
+      '7.png',
+    );
   });
 });

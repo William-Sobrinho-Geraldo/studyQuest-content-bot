@@ -409,10 +409,13 @@ export class SchedulerService
             ? { topic, caption, videoUrl: asset.publicUrl }
             : { topic, caption, imageUrl: asset.publicUrl };
 
+        let instagramSucceeded = false;
+
         try {
           const mediaId = await this.withStage('instagram', () =>
             this.publishToInstagram(type, content),
           );
+          instagramSucceeded = true;
 
           await this.withStage('media.commit', () =>
             this.mediaService.commitContentAsset(
@@ -429,9 +432,15 @@ export class SchedulerService
             publishedAt: new Date().toISOString(),
           };
         } catch (error) {
-          await this.mediaService
-            .releaseContentAsset(assetType, asset.sourceFileName)
-            .catch(() => undefined);
+          // Only release the asset when the Instagram publication itself failed
+          // (the asset was not consumed). If the failure happened after a
+          // successful publish (media.commit), the asset is already live and
+          // must stay reserved/marked so it is never re-selected.
+          if (!instagramSucceeded) {
+            await this.mediaService
+              .releaseContentAsset(assetType, asset.sourceFileName)
+              .catch(() => undefined);
+          }
 
           throw error;
         }
