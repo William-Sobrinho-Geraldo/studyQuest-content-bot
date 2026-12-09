@@ -1,5 +1,4 @@
 import { randomUUID } from 'node:crypto';
-import { existsSync } from 'node:fs';
 import {
   access,
   copyFile,
@@ -7,17 +6,22 @@ import {
   readdir,
   readFile,
   rename,
-  writeFile,
 } from 'node:fs/promises';
-import { extname, isAbsolute, join, resolve } from 'node:path';
+import { extname, join } from 'node:path';
 import {
   BadRequestException,
   HttpException,
+  Inject,
   Injectable,
   Logger,
   ServiceUnavailableException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import {
+  resolveContentAssetsDir,
+  resolveGeneratedImagesDir,
+} from './media-paths.js';
+import { USED_ASSETS_STORE, type UsedAssetsStore } from './used-assets.store.js';
 
 export type ContentAssetType = 'posts' | 'reels' | 'stories';
 export type ContentAssetKind = 'image' | 'video';
@@ -30,8 +34,6 @@ const CONTENT_EXTENSIONS_BY_TYPE: Record<ContentAssetType, Set<string>> = {
   reels: VIDEO_EXTENSIONS,
   stories: IMAGE_EXTENSIONS,
 };
-
-const CONTENT_TYPES: readonly ContentAssetType[] = ['posts', 'reels', 'stories'];
 
 const NATURAL_FILE_NAME_COLLATOR = new Intl.Collator('en', {
   numeric: true,
@@ -55,78 +57,6 @@ interface StoryResetResult {
   restoredFiles: number;
 }
 
-function resolveConfiguredDir(
-  envVarName: string,
-  configured: string | undefined,
-  requireExisting = false,
-): string | null {
-  if (!configured) {
-    return null;
-  }
-
-  if (!isAbsolute(configured) || (requireExisting && !existsSync(configured))) {
-    new Logger('MediaService').warn(
-      `Ignoring ${envVarName}="${configured}": not a valid absolute path on this platform.`,
-    );
-
-    return null;
-  }
-
-  return resolve(configured);
-}
-
-function resolveContentAssetsDir(): string {
-  const candidates = [
-    join(process.cwd(), 'src', 'assets', 'content'),
-    join(process.cwd(), 'dist', 'assets', 'content'),
-  ];
-
-  const existing = candidates.find((candidate) => existsSync(candidate));
-
-  if (existing) {
-    return resolve(existing);
-  }
-
-  return (
-    resolveConfiguredDir(
-      'CONTENT_ASSETS_DIR',
-      process.env.CONTENT_ASSETS_DIR?.trim(),
-      true,
-    ) ?? resolve(candidates[0])
-  );
-}
-
-function resolveGeneratedImagesDir(): string {
-  return (
-    resolveConfiguredDir(
-      'GENERATED_IMAGES_DIR',
-      process.env.GENERATED_IMAGES_DIR?.trim(),
-    ) ?? resolve(process.cwd(), 'public', 'generated')
-  );
-}
-
-/**
- * Resolves the directory that holds the durable "used" manifest. When
- * `USED_MANIFEST_DIR` is set to an absolute path, it is used verbatim (so it
- * can point to a persistent disk that survives Render Free sleep/deploys).
- * Otherwise it falls back to the content assets directory.
- */
-function resolveUsedManifestDir(): string {
-  const configured = process.env.USED_MANIFEST_DIR?.trim();
-
-  if (configured && isAbsolute(configured)) {
-    return resolve(configured);
-  }
-
-  if (configured) {
-    new Logger('MediaService').warn(
-      `Ignoring USED_MANIFEST_DIR="${configured}": not a valid absolute path on this platform.`,
-    );
-  }
-
-  return resolveContentAssetsDir();
-}
-
 export interface SelectedContentAsset {
   sourceFileName: string;
   fileName: string;
@@ -144,11 +74,7 @@ export class MediaService {
   private readonly logger = new Logger(MediaService.name);
   private readonly contentDir = resolveContentAssetsDir();
   private readonly generatedDir = resolveGeneratedImagesDir();
-  private readonly usedManifestDir = resolveUsedManifestDir();
-  private readonly usedManifestPath = join(
-    this.usedManifestDir,
-    '.used-manifest.json',
-  );
+  private readonly postStartNumber: number;
   private selectionQueue: Promise<unknown> = Promise.resolve();
   /**
    * Source file names reserved by a selection but not yet consumed (renamed to
@@ -156,19 +82,13 @@ export class MediaService {
    * file names (e.g. posts/1.png vs stories/1.png).
    */
   private readonly reservedSourceFiles = new Set<string>();
-  /**
-   * Durable record of consumed assets, keyed by content type. Unlike the `_used`
-   * rename (which lives on an ephemeral filesystem on Render Free), this
-   * manifest can be persisted to a disk that survives sleep/deploy.
-   */
-  private readonly consumedManifest = new Map<ContentAssetType, Set<string>>();
-  private manifestLoaded = false;
 
-  constructor(private readonly configService: ConfigService) {
+  constructor(
+    private readonly configService: ConfigService,
+    @Inject(USED_ASSETS_STORE) private readonly usedAssetsStore: UsedAssetsStore,
+  ) {
+    this.postStartNumber = this.resolvePostStartNumber();
     this.logger.log(`Content assets directory resolved to "${this.contentDir}".`);
-    this.logger.log(
-      `Used manifest resolved to "${this.usedManifestPath}".`,
-    );
   }
 
   /**
@@ -206,16 +126,25 @@ export class MediaService {
   }
 
   /**
-   * Marks a previously selected asset as used (renames it to `_used`). Must be
-   * called only after the publication succeeded.
+   * Marks a previously selected asset as used. Must be called only after the
+   * publication succeeded. The durable record is written to the configured
+   * {@link UsedAssetsStore} (Supabase or local manifest) before the in-memory
+   * reservation is released.
    */
   async commitContentAsset(
     type: ContentAssetType,
     sourceFileName: string,
+    slot?: string,
+    instagramMediaId?: string,
   ): Promise<void> {
     return this.runExclusive(async () => {
       try {
-        await this.markContentAssetAsUsed(type, sourceFileName);
+        await this.markContentAssetAsUsed(
+          type,
+          sourceFileName,
+          slot,
+          instagramMediaId,
+        );
       } catch (error) {
         if (error instanceof HttpException) {
           throw error;
@@ -332,9 +261,9 @@ export class MediaService {
   private async markContentAssetAsUsed(
     type: ContentAssetType,
     sourceFileName: string,
+    slot?: string,
+    instagramMediaId?: string,
   ): Promise<void> {
-    await this.ensureManifestLoaded();
-
     const typeDir = join(this.contentDir, type);
     const extension = extname(sourceFileName).toLowerCase();
     const usedFileName = await this.buildUsedFileName(
@@ -345,112 +274,30 @@ export class MediaService {
     const sourcePath = join(typeDir, sourceFileName);
     const usedFilePath = join(typeDir, usedFileName);
 
-    let renameFailed = false;
-    let renameError: unknown;
-
+    // The `_used` rename is a local marker (for git visibility in dev). It is
+    // best-effort: the durable store below is the authoritative source of truth.
     try {
       await rename(sourcePath, usedFilePath);
-      this.reservedSourceFiles.delete(this.reserveKey(type, sourceFileName));
       this.logger.log(
         `Local asset "${sourceFileName}" (${type}) marked as "${usedFileName}".`,
       );
     } catch (error) {
-      renameFailed = true;
-      renameError = error;
-      // Keep the reservation: the asset has already been published, so it must
-      // not become eligible again within this process even though the `_used`
-      // rename failed. The durable manifest below adds a second layer of
-      // protection across process restarts.
       this.logger.error(
-        `Failed to mark "${sourceFileName}" (${type}) as used; keeping it reserved to avoid re-selection. Error: ${this.getErrorMessage(error)}`,
+        `Failed to rename "${sourceFileName}" (${type}) to "_used"; the durable store still records it as consumed. Error: ${this.getErrorMessage(error)}`,
       );
     }
 
-    // Record consumption durably regardless of the `_used` rename outcome, so
-    // the asset is not re-selected after a process restart/sleep (e.g. Render
-    // Free). Persistence failures are logged but do not mask the rename result.
-    await this.markConsumedAndPersist(type, sourceFileName);
-
-    if (renameFailed) {
-      throw new ServiceUnavailableException(
-        `Falha ao marcar o arquivo "${sourceFileName}" de ${type} como utilizado: ${this.getErrorMessage(renameError)}`,
-      );
-    }
-  }
-
-  private async ensureManifestLoaded(): Promise<void> {
-    if (this.manifestLoaded) {
-      return;
-    }
-
-    this.manifestLoaded = true;
-
-    for (const type of CONTENT_TYPES) {
-      this.consumedManifest.set(type, new Set());
-    }
-
-    try {
-      const raw = await readFile(this.usedManifestPath, 'utf8');
-      const parsed = JSON.parse(raw) as Record<string, unknown>;
-
-      for (const type of CONTENT_TYPES) {
-        const value = parsed[type];
-
-        if (!Array.isArray(value)) {
-          continue;
-        }
-
-        this.consumedManifest.set(
-          type,
-          new Set(
-            value.filter((item): item is string => typeof item === 'string'),
-          ),
-        );
-      }
-    } catch {
-      // Missing or unreadable/invalid manifest: start from an empty consumed set.
-    }
-  }
-
-  private isConsumed(type: ContentAssetType, fileName: string): boolean {
-    return this.consumedManifest.get(type)?.has(fileName) ?? false;
-  }
-
-  private markConsumed(type: ContentAssetType, fileName: string): void {
-    this.consumedManifest.get(type)?.add(fileName);
-  }
-
-  private async markConsumedAndPersist(
-    type: ContentAssetType,
-    fileName: string,
-  ): Promise<void> {
-    this.markConsumed(type, fileName);
-
-    try {
-      await this.persistManifest();
-    } catch (error) {
-      this.logger.error(
-        `Failed to persist used manifest after consuming "${fileName}" (${type}): ${this.getErrorMessage(error)}`,
-      );
-    }
-  }
-
-  private async persistManifest(): Promise<void> {
-    await mkdir(this.usedManifestDir, { recursive: true });
-
-    const data: Record<string, string[]> = {};
-
-    for (const type of CONTENT_TYPES) {
-      data[type] = [...(this.consumedManifest.get(type) ?? [])].sort(
-        NATURAL_FILE_NAME_COLLATOR.compare,
-      );
-    }
-
-    await writeFile(
-      this.usedManifestPath,
-      JSON.stringify(data, null, 2),
-      'utf8',
+    // Persist consumption durably (Supabase or local manifest). If this fails,
+    // the in-memory reservation is kept so the asset is not re-selected within
+    // this process.
+    await this.usedAssetsStore.recordConsumed(
+      type,
+      sourceFileName,
+      slot,
+      instagramMediaId,
     );
+
+    this.reservedSourceFiles.delete(this.reserveKey(type, sourceFileName));
   }
 
   private getAllowedExtensions(
@@ -500,8 +347,6 @@ export class MediaService {
     typeDir: string,
     type: ContentAssetType,
   ): Promise<StoryResetResult> {
-    await this.ensureManifestLoaded();
-
     const entries = await readdir(typeDir, { withFileTypes: true });
     const fileNames = entries
       .filter((entry) => entry.isFile())
@@ -537,17 +382,9 @@ export class MediaService {
       }
     }
 
-    // Clear the durable consumed manifest for this type so the restored files
-    // (and any other consumed assets) become eligible again for the next cycle.
-    this.consumedManifest.set(type, new Set());
-
-    try {
-      await this.persistManifest();
-    } catch (error) {
-      this.logger.error(
-        `Failed to persist used manifest after story cycle reset: ${this.getErrorMessage(error)}`,
-      );
-    }
+    // Advance the durable cycle (Supabase) or clear the local manifest so the
+    // restored files become eligible again for the next cycle.
+    await this.usedAssetsStore.resetCycle(type);
 
     if (restoredFiles > 0) {
       this.logger.log(
@@ -566,7 +403,8 @@ export class MediaService {
     type: ContentAssetType,
     allowedExtensions: Set<string>,
   ): Promise<string | null> {
-    await this.ensureManifestLoaded();
+    const consumed = await this.usedAssetsStore.listConsumed(type);
+    const startNumber = type === 'posts' ? this.postStartNumber : 1;
 
     const entries = await readdir(typeDir, { withFileTypes: true });
     const eligibleFiles = entries
@@ -576,7 +414,8 @@ export class MediaService {
         allowedExtensions.has(extname(fileName).toLowerCase()),
       )
       .filter((fileName) => !USED_FILE_PATTERN.test(fileName))
-      .filter((fileName) => !this.isConsumed(type, fileName))
+      .filter((fileName) => !consumed.has(fileName))
+      .filter((fileName) => !this.isBelowStartNumber(fileName, startNumber))
       .filter(
         (fileName) =>
           !this.reservedSourceFiles.has(this.reserveKey(type, fileName)),
@@ -612,6 +451,28 @@ export class MediaService {
 
   private reserveKey(type: ContentAssetType, fileName: string): string {
     return `${type}::${fileName}`;
+  }
+
+  private resolvePostStartNumber(): number {
+    const raw = this.configService.get<string>('POST_START_NUMBER');
+
+    if (raw === undefined || raw.trim() === '') {
+      return 2;
+    }
+
+    const parsed = Number.parseInt(raw.trim(), 10);
+
+    return Number.isFinite(parsed) && parsed >= 1 ? parsed : 2;
+  }
+
+  private isBelowStartNumber(fileName: string, startNumber: number): boolean {
+    if (!Number.isFinite(startNumber) || startNumber <= 1) {
+      return false;
+    }
+
+    const leadingNumber = Number.parseInt(fileName, 10);
+
+    return Number.isFinite(leadingNumber) && leadingNumber < startNumber;
   }
 
   private async pathExists(path: string): Promise<boolean> {

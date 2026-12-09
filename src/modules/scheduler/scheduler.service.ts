@@ -330,7 +330,7 @@ export class SchedulerService
         `🚀 [SLOT] start slot=${slotName} type=${mediaType} source=${source} key=${slotKey}`,
       );
 
-      const result = await this.publish(type);
+      const result = await this.publish(type, slotName);
       const finishedAt = new Date();
       const durationMs = Date.now() - startedAtMs;
 
@@ -383,7 +383,10 @@ export class SchedulerService
     }
   }
 
-  private async publish(type: ScheduledPublicationType): Promise<PublishResult> {
+  private async publish(
+    type: ScheduledPublicationType,
+    slotName?: string,
+  ): Promise<PublishResult> {
     return this.withStage('gemini', async () => {
       const plan = await this.aiService.generateContentPlan(
         undefined,
@@ -421,6 +424,8 @@ export class SchedulerService
             this.mediaService.commitContentAsset(
               assetType,
               asset.sourceFileName,
+              slotName,
+              mediaId,
             ),
           );
 

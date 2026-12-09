@@ -2,6 +2,7 @@ import { ServiceUnavailableException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { resolve } from 'node:path';
 import { MediaService } from './media.service.js';
+import type { UsedAssetsStore } from './used-assets.store.js';
 
 /**
  * In-memory filesystem mock. `MediaService` only touches the fs through
@@ -11,7 +12,7 @@ import { MediaService } from './media.service.js';
 const fsMock = vi.hoisted(() => {
   const state = {
     storyFiles: ['6.png', '7.png', '8.png'] as string[],
-    manifestContent: null as string | null,
+    postFiles: ['1.png', '2.png', '3.png'] as string[],
     renameFailFor: null as string | null,
   };
 
@@ -28,27 +29,22 @@ const fsMock = vi.hoisted(() => {
   const copyFile = vi.fn(async () => undefined);
   const mkdir = vi.fn(async () => undefined);
 
-  const readdir = vi.fn(async () =>
-    state.storyFiles.map((name) => ({
+  const readdir = vi.fn(async (dir: unknown) => {
+    const path = String(dir);
+    const files = path.endsWith('stories')
+      ? state.storyFiles
+      : path.endsWith('posts')
+        ? state.postFiles
+        : [];
+
+    return files.map((name) => ({
       name,
       isFile: () => true,
       isDirectory: () => false,
-    })),
-  );
-
-  const readFile = vi.fn(async (p: unknown) => {
-    const path = String(p);
-
-    if (path.endsWith('.used-manifest.json')) {
-      if (state.manifestContent !== null) {
-        return state.manifestContent;
-      }
-
-      throw new Error('ENOENT manifest');
-    }
-
-    return Buffer.from('fake-image-bytes');
+    }));
   });
+
+  const readFile = vi.fn(async () => Buffer.from('fake-image-bytes'));
 
   const rename = vi.fn(async (from: unknown, to: unknown) => {
     const fromPath = String(from);
@@ -60,19 +56,14 @@ const fsMock = vi.hoisted(() => {
       throw new Error(`EPERM: rename failed for ${fromName}`);
     }
 
-    const index = state.storyFiles.indexOf(fromName);
+    const list = fromPath.includes('stories') ? state.storyFiles : state.postFiles;
+    const index = list.indexOf(fromName);
     if (index !== -1) {
-      state.storyFiles.splice(index, 1);
+      list.splice(index, 1);
     }
 
-    state.storyFiles.push(toName);
-    state.storyFiles.sort((a, b) => a.localeCompare(b, 'en', { numeric: true }));
-  });
-
-  const writeFile = vi.fn(async (p: unknown, content: string) => {
-    if (String(p).endsWith('.used-manifest.json')) {
-      state.manifestContent = content;
-    }
+    list.push(toName);
+    list.sort((a, b) => a.localeCompare(b, 'en', { numeric: true }));
   });
 
   return {
@@ -84,7 +75,6 @@ const fsMock = vi.hoisted(() => {
     readdir,
     readFile,
     rename,
-    writeFile,
   };
 });
 
@@ -105,35 +95,96 @@ vi.mock('node:fs/promises', async (importOriginal) => {
     readdir: fsMock.readdir,
     readFile: fsMock.readFile,
     rename: fsMock.rename,
-    writeFile: fsMock.writeFile,
   };
 });
 
-function makeService(): MediaService {
-  return new MediaService({ get: () => undefined } as unknown as ConfigService);
+function makeStore(overrides: Partial<UsedAssetsStore> = {}): UsedAssetsStore {
+  return {
+    listConsumed: vi.fn(async () => new Set<string>()),
+    recordConsumed: vi.fn(async () => undefined),
+    resetCycle: vi.fn(async () => undefined),
+    ...overrides,
+  };
 }
 
-describe('MediaService story asset lifecycle', () => {
+function makeService(
+  store?: UsedAssetsStore,
+  config: Record<string, unknown> = {},
+): MediaService {
+  const configService = {
+    get: (key: string) => config[key],
+  } as unknown as ConfigService;
+
+  return new MediaService(configService, store ?? makeStore());
+}
+
+describe('MediaService story/post asset lifecycle', () => {
   beforeEach(() => {
     process.env.CONTENT_ASSETS_DIR = resolve('/fake/content');
-    process.env.USED_MANIFEST_DIR = resolve('/fake/manifest');
     fsMock.state.storyFiles = ['6.png', '7.png', '8.png'];
-    fsMock.state.manifestContent = null;
+    fsMock.state.postFiles = ['1.png', '2.png', '3.png'];
     fsMock.state.renameFailFor = null;
     vi.clearAllMocks();
   });
 
   afterEach(() => {
     delete process.env.CONTENT_ASSETS_DIR;
-    delete process.env.USED_MANIFEST_DIR;
   });
 
-  it('keeps the asset reserved when the _used rename fails, preventing re-selection', async () => {
-    const service = makeService();
+  it('skips assets reported as consumed by the store', async () => {
+    const store = makeStore({
+      listConsumed: vi.fn(async () => new Set(['6.png'])),
+    });
+    const service = makeService(store);
+
+    const selected = await service.selectContentAsset('stories', 'image');
+    expect(selected.sourceFileName).toBe('7.png');
+    expect(store.listConsumed).toHaveBeenCalledWith('stories');
+  });
+
+  it('starts posts from POST_START_NUMBER (2) even when 1.png is not consumed', async () => {
+    const store = makeStore(); // listConsumed -> empty set
+    const service = makeService(store, { POST_START_NUMBER: '2' });
+
+    const selected = await service.selectContentAsset('posts', 'image');
+    expect(selected.sourceFileName).toBe('2.png');
+  });
+
+  it('records consumption and releases the reservation on commit', async () => {
+    const store = makeStore();
+    const service = makeService(store);
 
     const first = await service.selectContentAsset('stories', 'image');
     expect(first.sourceFileName).toBe('6.png');
 
+    await service.commitContentAsset(
+      'stories',
+      '6.png',
+      'story-morning',
+      'media-123',
+    );
+
+    expect(store.recordConsumed).toHaveBeenCalledWith(
+      'stories',
+      '6.png',
+      'story-morning',
+      'media-123',
+    );
+  });
+
+  it('keeps the reservation and throws when recording consumption fails', async () => {
+    const store = makeStore({
+      recordConsumed: vi
+        .fn()
+        .mockRejectedValue(new ServiceUnavailableException('boom')),
+    });
+    const service = makeService(store);
+
+    const first = await service.selectContentAsset('stories', 'image');
+    expect(first.sourceFileName).toBe('6.png');
+
+    // Force the rename to fail so 6.png stays eligible on disk: only the
+    // in-memory reservation prevents re-selection after the store write fails.
     fsMock.state.renameFailFor = '6.png';
 
     await expect(
@@ -156,23 +207,19 @@ describe('MediaService story asset lifecycle', () => {
     expect(second.sourceFileName).toBe('6.png');
   });
 
-  it('persists consumption in the manifest and blocks re-selection across a new instance', async () => {
-    const service = makeService();
+  it('resets the cycle through the store when the story stock is exhausted', async () => {
+    const consumed = new Set(['6.png', '7.png', '8.png']);
+    const store = makeStore({
+      listConsumed: vi.fn(async () => new Set(consumed)),
+      resetCycle: vi.fn(async () => {
+        consumed.clear();
+      }),
+    });
+    const service = makeService(store);
 
-    const first = await service.selectContentAsset('stories', 'image');
-    expect(first.sourceFileName).toBe('6.png');
+    const selected = await service.selectContentAsset('stories', 'image');
 
-    await service.commitContentAsset('stories', '6.png');
-
-    const second = await service.selectContentAsset('stories', 'image');
-    expect(second.sourceFileName).toBe('7.png');
-
-    // Simulate Render Free: the ephemeral filesystem resets (the `_used` rename
-    // is gone), but the durable manifest survives on disk.
-    fsMock.state.storyFiles = ['6.png', '7.png', '8.png'];
-
-    const restarted = makeService();
-    const afterRestart = await restarted.selectContentAsset('stories', 'image');
-    expect(afterRestart.sourceFileName).toBe('7.png');
+    expect(store.resetCycle).toHaveBeenCalledWith('stories');
+    expect(selected.sourceFileName).toBe('6.png');
   });
 });

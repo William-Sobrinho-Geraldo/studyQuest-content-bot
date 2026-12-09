@@ -127,6 +127,8 @@ describe('SchedulerService story asset handling', () => {
     expect(mediaService.commitContentAsset).toHaveBeenCalledWith(
       'stories',
       '1.png',
+      'story-morning',
+      'media-story',
     );
     expect(mediaService.releaseContentAsset).not.toHaveBeenCalled();
   });
@@ -173,11 +175,15 @@ describe('SchedulerService story asset handling', () => {
       1,
       'stories',
       '6.png',
+      'story-morning',
+      'media-story',
     );
     expect(mediaService.commitContentAsset).toHaveBeenNthCalledWith(
       2,
       'stories',
       '7.png',
+      'story-afternoon',
+      'media-story',
     );
   });
 });
