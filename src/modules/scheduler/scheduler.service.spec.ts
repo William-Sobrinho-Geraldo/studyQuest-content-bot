@@ -1,5 +1,8 @@
 import { BadGatewayException, ServiceUnavailableException } from '@nestjs/common';
-import { SchedulerService } from './scheduler.service.js';
+import {
+  PublicationFailedException,
+  SchedulerService,
+} from './scheduler.service.js';
 import { SlotRegistry } from './slot-registry.service.js';
 
 function makeService() {
@@ -26,6 +29,7 @@ function makeService() {
   };
   const schedulerRegistry = {
     getCronJobs: () => new Map(),
+    addCronJob: vi.fn(),
     deleteCronJob: vi.fn(),
   };
   const slotRegistry = new SlotRegistry();
@@ -38,7 +42,13 @@ function makeService() {
     slotRegistry,
   );
 
-  return { service, instagramService, mediaService, slotRegistry };
+  return {
+    service,
+    instagramService,
+    mediaService,
+    schedulerRegistry,
+    slotRegistry,
+  };
 }
 
 describe('SchedulerService slot idempotency', () => {
@@ -185,5 +195,45 @@ describe('SchedulerService story asset handling', () => {
       'story-afternoon',
       'media-story',
     );
+  });
+});
+
+describe('SchedulerService failure surface', () => {
+  it('throws a 503 PublicationFailedException with the failing stage', async () => {
+    const { service, instagramService } = makeService();
+    instagramService.publishPhoto.mockRejectedValueOnce(
+      new BadGatewayException('boom'),
+    );
+
+    const error = await service
+      .triggerManualPublish('post', 'post-lunch')
+      .catch((e: unknown) => e);
+
+    expect(error).toBeInstanceOf(PublicationFailedException);
+    expect(error.getStatus()).toBe(503);
+    expect(error.stage).toBe('instagram');
+  });
+});
+
+describe('SchedulerService internal cron gating', () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  it('does not register internal cron jobs by default', () => {
+    const { service, schedulerRegistry } = makeService();
+
+    service.onApplicationBootstrap();
+
+    expect(schedulerRegistry.addCronJob).not.toHaveBeenCalled();
+  });
+
+  it('registers the four internal cron jobs when ENABLE_INTERNAL_CRON=true', () => {
+    vi.stubEnv('ENABLE_INTERNAL_CRON', 'true');
+    const { service, schedulerRegistry } = makeService();
+
+    service.onApplicationBootstrap();
+
+    expect(schedulerRegistry.addCronJob).toHaveBeenCalledTimes(4);
   });
 });

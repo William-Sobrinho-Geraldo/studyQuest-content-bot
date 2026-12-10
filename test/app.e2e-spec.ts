@@ -5,7 +5,7 @@ import request from 'supertest';
 import { App } from 'supertest/types';
 import { AppModule } from './../src/app.module.js';
 
-const EXPECTED_CRON_JOBS = [
+const OFFICIAL_SLOT_NAMES = [
   'story-morning',
   'post-lunch',
   'story-afternoon',
@@ -44,12 +44,12 @@ describe('AppController (e2e)', () => {
     expect(response.body.uptimeSeconds).toBeGreaterThanOrEqual(0);
   });
 
-  it('should keep all expected cron jobs registered', () => {
+  it('does not register internal cron jobs by default (external trigger is the official path)', () => {
     const schedulerRegistry = app.get(SchedulerRegistry);
     const registeredJobs = schedulerRegistry.getCronJobs();
 
-    for (const jobName of EXPECTED_CRON_JOBS) {
-      expect(registeredJobs.has(jobName)).toBe(true);
+    for (const jobName of OFFICIAL_SLOT_NAMES) {
+      expect(registeredJobs.has(jobName)).toBe(false);
     }
   });
 

@@ -63,6 +63,7 @@ $ npm run test:cov
 - Configure um monitor externo (UptimeRobot, cron-job.org, etc.) chamando `/health` a cada 5 a 10 minutos. O Render Free coloca o serviço para dormir após cerca de 15 minutos sem tráfego HTTP, e cron jobs em memória não executam enquanto o processo está suspenso.
 - No painel do Render, defina o Health Check Path como `/health`.
 - `SCHEDULER_TRIGGER_TOKEN` é opcional. Quando definido, `POST /scheduler/trigger/:type` exige o header `x-scheduler-token`.
+- O agendador interno (`@nestjs/schedule`) fica **desabilitado por padrão**. Use `POST /scheduler/trigger/:type` como gatilho oficial (ex.: cron-job.org). Para usar o agendador interno no lugar, defina `ENABLE_INTERNAL_CRON=true` — nunca rode os dois juntos para o mesmo slot.
 - Jobs perdidos durante deploy ou spin down não são recuperados automaticamente, evitando publicações duplicadas.
 
 ## Deployment

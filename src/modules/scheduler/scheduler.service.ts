@@ -4,8 +4,10 @@ import {
   Logger,
   OnApplicationBootstrap,
   OnApplicationShutdown,
+  ServiceUnavailableException,
 } from '@nestjs/common';
-import { Cron, SchedulerRegistry } from '@nestjs/schedule';
+import { SchedulerRegistry } from '@nestjs/schedule';
+import { CronJob } from 'cron';
 import { ensurePlayStoreCta } from '../../common/caption-cta.js';
 import { AiService, type ContentMediaType } from '../ai/ai.service.js';
 import { InstagramService } from '../instagram/instagram.service.js';
@@ -102,6 +104,30 @@ class StageError extends Error {
   }
 }
 
+/**
+ * Failure surfaced by the HTTP trigger endpoint when a publication fails. It
+ * maps to HTTP 503 with the failing stage and the underlying error detail, so
+ * the external scheduler (cron-job.org) can record a real failure instead of a
+ * false-positive 201.
+ */
+export class PublicationFailedException extends ServiceUnavailableException {
+  readonly stage: string;
+  readonly originalError: unknown;
+
+  constructor(stage: string, originalError: unknown) {
+    super({
+      message: `Publicação falhou no estágio "${stage}".`,
+      stage,
+      detail:
+        originalError instanceof Error
+          ? originalError.message
+          : String(originalError),
+    });
+    this.stage = stage;
+    this.originalError = originalError;
+  }
+}
+
 @Injectable()
 export class SchedulerService
   implements OnApplicationBootstrap, OnApplicationShutdown
@@ -117,17 +143,18 @@ export class SchedulerService
   ) {}
 
   onApplicationBootstrap(): void {
+    if (this.internalCronEnabled) {
+      this.registerInternalCronJobs();
+    }
+
     const registeredJobs = this.schedulerRegistry.getCronJobs();
-    const missingJobs = CRON_JOB_DEFINITIONS.filter(
-      (job) => !registeredJobs.has(job.name),
-    );
 
     this.logger.log(
       [
         `🗓️ [SCHEDULER:BOOT] startedAt=${this.formatSaoPauloDate(new Date())}`,
         `   node=${process.version} pid=${process.pid} env=${process.env.NODE_ENV ?? 'development'}`,
         `   renderService=${process.env.RENDER_SERVICE_NAME ?? 'n/a'} renderCommit=${process.env.RENDER_GIT_COMMIT ?? 'n/a'}`,
-        '   Cron em memória: execuções perdidas durante sleep/deploy não são recuperadas.',
+        `   Cron interno: ${this.internalCronEnabled ? 'HABILITADO (ENABLE_INTERNAL_CRON=true)' : 'DESABILITADO — disparo oficial via POST /scheduler/trigger/:type (cron-job.org)'}`,
         '   Agendamentos:',
         ...CRON_JOB_DEFINITIONS.map((job) => {
           const nextRun = this.getNextRun(registeredJobs.get(job.name));
@@ -137,12 +164,6 @@ export class SchedulerService
         '   • Reels: somente via trigger manual',
       ].join('\n'),
     );
-
-    if (missingJobs.length > 0) {
-      this.logger.warn(
-        `[SCHEDULER] Cron jobs não registrados: ${missingJobs.map((job) => job.name).join(', ')}`,
-      );
-    }
 
     if (!process.env.SCHEDULER_TRIGGER_TOKEN?.trim()) {
       this.logger.warn(
@@ -173,36 +194,32 @@ export class SchedulerService
     );
   }
 
-  @Cron(CRON_JOBS.storyMorning.expression, {
-    name: CRON_JOBS.storyMorning.name,
-    timeZone: CRON_TIME_ZONE,
-  })
-  async handleMorningStorySchedule(): Promise<void> {
-    await this.runScheduledPublication(CRON_JOBS.storyMorning);
+  /**
+   * Internal @Cron jobs are opt-in. They are disabled by default because they
+   * collide with the external cron-job.org trigger on the same idempotency slot
+   * keys (both fire at the same "HH:mm" in America/Sao_Paulo) and their errors
+   * are otherwise swallowed silently. Enable with ENABLE_INTERNAL_CRON=true and
+   * remove the equivalent cron-job.org jobs.
+   */
+  private get internalCronEnabled(): boolean {
+    return process.env.ENABLE_INTERNAL_CRON?.trim().toLowerCase() === 'true';
   }
 
-  @Cron(CRON_JOBS.postLunch.expression, {
-    name: CRON_JOBS.postLunch.name,
-    timeZone: CRON_TIME_ZONE,
-  })
-  async handleLunchPostSchedule(): Promise<void> {
-    await this.runScheduledPublication(CRON_JOBS.postLunch);
-  }
+  private registerInternalCronJobs(): void {
+    for (const job of CRON_JOB_DEFINITIONS) {
+      const cronJob = CronJob.from({
+        cronTime: job.expression,
+        onTick: () => {
+          void this.runScheduledPublication(job);
+        },
+        start: true,
+        timeZone: CRON_TIME_ZONE,
+        name: job.name,
+        unrefTimeout: true,
+      });
 
-  @Cron(CRON_JOBS.storyAfternoon.expression, {
-    name: CRON_JOBS.storyAfternoon.name,
-    timeZone: CRON_TIME_ZONE,
-  })
-  async handleAfternoonStorySchedule(): Promise<void> {
-    await this.runScheduledPublication(CRON_JOBS.storyAfternoon);
-  }
-
-  @Cron(CRON_JOBS.postEvening.expression, {
-    name: CRON_JOBS.postEvening.name,
-    timeZone: CRON_TIME_ZONE,
-  })
-  async handleEveningPostSchedule(): Promise<void> {
-    await this.runScheduledPublication(CRON_JOBS.postEvening);
+      this.schedulerRegistry.addCronJob(job.name, cronJob);
+    }
   }
 
   /**
@@ -377,7 +394,10 @@ export class SchedulerService
         `❌ [SLOT] failed slot=${slotName} type=${mediaType} stage=${stage} message="${message}"`,
       );
 
-      throw error instanceof StageError ? error.originalError : error;
+      throw new PublicationFailedException(
+        stage,
+        error instanceof StageError ? error.originalError : error,
+      );
     } finally {
       this.slotRegistry.release(slotKey);
     }
