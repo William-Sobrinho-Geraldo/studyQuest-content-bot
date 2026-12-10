@@ -31,12 +31,6 @@ const MODEL_DEFINITIVE_ERROR_PATTERNS = [
   'discontinued',
 ];
 
-const MODEL_TEMPORARY_ERROR_PATTERNS = [
-  'high demand',
-  'overloaded',
-  'unavailable',
-];
-
 const SYSTEM_INSTRUCTION = `Você é o estrategista de conteúdo da "StudyQuest", um aplicativo de estudos gamificado.
 Público-alvo: estudantes, concurseiros, universitários e desenvolvedores que querem melhorar foco, produtividade e consistência.
 Temas centrais: técnica Pomodoro, criação e manutenção de hábitos de estudo, foco, gamificação, disciplina, rotina e metas de estudo.
@@ -88,6 +82,17 @@ Formato da resposta:
 - "visualPrompt": prompt visual detalhado em inglês, alinhado à identidade de marca e às regras acima.
 - "headline": frase curta de destaque para a arte (opcional).`;
 
+const HARDCODED_CAPTIONS: readonly string[] = [
+  `Manter o foco nos estudos não precisa ser uma batalha solitária. No StudyQuest, cada sessão de Pomodoro concluída rende XP, ouro e equipamentos para você vencer a procrastinação e evoluir todos os dias!\n\nTransforme sua rotina de estudos em uma jornada épica e acompanhe seu progresso bloco por bloco.\n\n#StudyQuest #Gamificacao #Pomodoro #FocoNosEstudos #Concurseiros\n\n📲 Baixe o StudyQuest na Google Play Store! Link direto na nossa bio do perfil. Gamifique seus estudos hoje mesmo! ⚔️✨`,
+  `Cada minuto de concentração conta na sua evolução. Com o StudyQuest, seus blocos de Pomodoro viram XP, moedas e recompensas dentro do app para manter sua constância lá em cima!\n\nChega de estudar sem ver progresso: transforme suas metas diárias em conquistas reais.\n\n#StudyQuest #Gamificacao #Pomodoro #RotinaDeEstudos #Concurseiros\n\n📲 Baixe o StudyQuest na Google Play Store! Link direto na nossa bio do perfil. Gamifique seus estudos hoje mesmo! ⚔️✨`,
+  `Disciplina fica muito mais leve quando você enxerga cada avanço. No StudyQuest, completar seus ciclos de foco garante XP, ouro e itens para fortalecer seu personagem enquanto você domina o conteúdo!\n\nOrganize suas sessões, vença o cansaço e suba de nível nos estudos.\n\n#StudyQuest #Gamificacao #Pomodoro #Produtividade #Estudos\n\n📲 Baixe o StudyQuest na Google Play Store! Link direto na nossa bio do perfil. Gamifique seus estudos hoje mesmo! ⚔️✨`,
+];
+
+const FALLBACK_VISUAL_PROMPT =
+  'Clean RPG game UI style, modern pixel art fantasy illustration, dark neon interface with XP bars and health hearts, vibrant purple, violet, electric blue, gold and neon green palette, fantasy aesthetic for students, featuring the StudyQuest logo and mascot from reference assets.';
+
+const FALLBACK_HEADLINE = 'Transforme seus estudos em uma aventura gamificada';
+
 @Injectable()
 export class AiService {
   private readonly logger = new Logger(AiService.name);
@@ -101,6 +106,9 @@ export class AiService {
   ];
   private readonly maxAttemptsPerModel = 3;
   private readonly retryBaseDelayMs = 2_000;
+  private readonly retryJitterMs = 500;
+  private readonly maxRetryDelayMs = 30_000;
+  private fallbackCaptionIndex = 0;
 
   constructor(private readonly configService: ConfigService) {
     const apiKey = this.configService.get<string>('GEMINI_API_KEY')?.trim();
@@ -111,7 +119,6 @@ export class AiService {
     topic?: string,
     mediaType: ContentMediaType = 'POST',
   ): Promise<ContentPlan> {
-    const client = this.getClient();
     const normalizedType = this.normalizeMediaType(mediaType);
     const trimmedTopic = topic?.trim();
 
@@ -124,6 +131,7 @@ export class AiService {
     ].join('\n');
 
     try {
+      const client = this.getClient();
       const response = await this.executeWithModelFallback((model) =>
         client.models.generateContent({
           model,
@@ -157,17 +165,11 @@ export class AiService {
 
       return { ...plan, caption, mediaType: normalizedType };
     } catch (error) {
-      if (error instanceof BadGatewayException) {
-        throw error;
-      }
-
-      this.logger.error(
-        `Failed to generate content plan: ${this.getErrorMessage(error)}`,
+      this.logger.warn(
+        `[FALLBACK] Gemini indisponível para ${normalizedType} (${this.getErrorMessage(error)}). Usando legenda hardcoded.`,
       );
 
-      throw new BadGatewayException(
-        `Failed to generate content plan via Gemini API: ${this.getErrorMessage(error)}`,
-      );
+      return this.buildFallbackPlan(normalizedType, trimmedTopic);
     }
   }
 
@@ -186,15 +188,38 @@ export class AiService {
     );
   }
 
+  private buildFallbackPlan(
+    mediaType: ContentMediaType,
+    topic?: string,
+  ): ContentPlan {
+    return {
+      topic: topic?.trim() || 'Foco e produtividade nos estudos',
+      mediaType,
+      caption: this.nextFallbackCaption(mediaType),
+      visualPrompt: FALLBACK_VISUAL_PROMPT,
+      headline: FALLBACK_HEADLINE,
+    };
+  }
+
+  private nextFallbackCaption(mediaType: ContentMediaType): string {
+    const fullCaption =
+      HARDCODED_CAPTIONS[this.fallbackCaptionIndex % HARDCODED_CAPTIONS.length];
+
+    this.fallbackCaptionIndex += 1;
+
+    if (mediaType === 'STORY') {
+      const hook = fullCaption.split('\n\n')[0] ?? fullCaption;
+
+      return ensurePlayStoreCta(hook, 'STORY', this.getPlayStoreUrl());
+    }
+
+    return ensurePlayStoreCta(fullCaption, mediaType, this.getPlayStoreUrl());
+  }
+
   private async executeWithModelFallback<T>(
     operation: (model: string) => Promise<T>,
   ): Promise<T> {
-    const currentIndex = this.fallbackModels.indexOf(this.currentModel);
-    const candidateModels =
-      currentIndex === -1
-        ? [this.currentModel, ...this.fallbackModels]
-        : [this.currentModel, ...this.fallbackModels.slice(currentIndex + 1)];
-
+    const candidateModels = this.buildCandidateModels();
     let finalError: unknown;
 
     for (let index = 0; index < candidateModels.length; index += 1) {
@@ -208,34 +233,40 @@ export class AiService {
 
           return result;
         } catch (error) {
+          finalError = error;
           const errorType = this.classifyModelError(error);
+          const reason = this.getModelErrorMessage(error);
 
-          if (!errorType) {
-            throw error;
+          if (errorType === 'definitive') {
+            this.logger.warn(
+              `Gemini model "${model}" indisponível (404/not found): ${reason}. Avançando para o próximo modelo.`,
+            );
+            break;
           }
 
-          finalError = error;
-
-          if (errorType === 'temporary' && attempt < this.maxAttemptsPerModel) {
-            const delayMs = this.retryBaseDelayMs * 2 ** (attempt - 1);
+          if (attempt < this.maxAttemptsPerModel) {
+            const delayMs = this.computeRetryDelay(error, attempt);
 
             this.logger.warn(
-              `Gemini model "${model}" is temporarily unavailable (${this.getErrorMessage(error)}). Retrying attempt ${attempt + 1}/${this.maxAttemptsPerModel} in ${delayMs}ms...`,
+              `Gemini model "${model}" temporariamente indisponível (${reason}). Tentativa ${attempt + 1}/${this.maxAttemptsPerModel} em ${delayMs}ms.`,
             );
 
             await this.wait(delayMs);
             continue;
           }
 
-          if (nextModel) {
-            this.currentModel = nextModel;
-            this.logger.warn(
-              `Gemini model "${model}" failed (${this.getErrorMessage(error)}). Switching to fallback model "${nextModel}"...`,
-            );
-          }
-
+          this.logger.warn(
+            `Gemini model "${model}" esgotou as ${this.maxAttemptsPerModel} tentativas (${reason}).`,
+          );
           break;
         }
+      }
+
+      if (nextModel) {
+        this.currentModel = nextModel;
+        this.logger.warn(
+          `Alternando para o modelo de fallback "${nextModel}".`,
+        );
       }
     }
 
@@ -244,47 +275,27 @@ export class AiService {
     );
   }
 
-  private classifyModelError(
-    error: unknown,
-  ): 'definitive' | 'temporary' | null {
-    if (!error) {
-      return null;
-    }
+  private buildCandidateModels(): string[] {
+    const currentIndex = this.fallbackModels.indexOf(this.currentModel);
+    const candidates =
+      currentIndex === -1
+        ? [this.currentModel, ...this.fallbackModels]
+        : [this.currentModel, ...this.fallbackModels.slice(currentIndex + 1)];
 
-    const candidate = error as {
-      status?: unknown;
-      code?: unknown;
-      httpStatus?: unknown;
-      response?: { status?: unknown };
-      error?: { status?: unknown; code?: unknown };
-    };
+    return candidates.map((model) => this.normalizeModelName(model));
+  }
 
-    const statuses = [
-      candidate.status,
-      candidate.code,
-      candidate.httpStatus,
-      candidate.response?.status,
-      candidate.error?.status,
-      candidate.error?.code,
-    ];
+  private normalizeModelName(model: string): string {
+    const trimmed = model.trim();
 
-    const hasDefinitiveStatus = statuses.some(
-      (status) =>
-        Number(status) === 404 || String(status).toUpperCase() === 'NOT_FOUND',
-    );
+    return trimmed.startsWith('models/')
+      ? trimmed.slice('models/'.length)
+      : trimmed;
+  }
 
-    if (hasDefinitiveStatus) {
+  private classifyModelError(error: unknown): 'definitive' | 'temporary' {
+    if (this.extractHttpStatus(error) === 404) {
       return 'definitive';
-    }
-
-    const hasTemporaryStatus = statuses.some(
-      (status) =>
-        Number(status) === 503 ||
-        String(status).toUpperCase() === 'UNAVAILABLE',
-    );
-
-    if (hasTemporaryStatus) {
-      return 'temporary';
     }
 
     const message = this.getModelErrorMessage(error).toLowerCase();
@@ -297,18 +308,83 @@ export class AiService {
       return 'definitive';
     }
 
-    if (
-      MODEL_TEMPORARY_ERROR_PATTERNS.some((pattern) =>
-        message.includes(pattern),
-      )
-    ) {
-      return 'temporary';
-    }
-
-    return null;
+    // 429, 503, quota/rate-limit, timeout, network and anything unclassified
+    // are treated as retryable so a single failure never aborts the chain.
+    return 'temporary';
   }
 
-  private async wait(delayMs: number): Promise<void> {
+  private extractHttpStatus(error: unknown): number | undefined {
+    if (!error || typeof error !== 'object') {
+      return undefined;
+    }
+
+    const candidate = error as {
+      status?: unknown;
+      code?: unknown;
+      httpStatus?: unknown;
+      response?: { status?: unknown };
+      error?: { status?: unknown; code?: unknown };
+    };
+
+    const values = [
+      candidate.status,
+      candidate.code,
+      candidate.httpStatus,
+      candidate.response?.status,
+      candidate.error?.status,
+      candidate.error?.code,
+    ];
+
+    for (const value of values) {
+      const status = Number(value);
+
+      if (Number.isFinite(status) && status >= 100) {
+        return status;
+      }
+    }
+
+    return undefined;
+  }
+
+  private computeRetryDelay(error: unknown, attempt: number): number {
+    const retryAfterSeconds = this.extractRetryAfterSeconds(error);
+
+    if (retryAfterSeconds !== undefined) {
+      return Math.min(retryAfterSeconds * 1000, this.maxRetryDelayMs);
+    }
+
+    const base = this.retryBaseDelayMs * 2 ** (attempt - 1);
+    const jitter = Math.floor(Math.random() * this.retryJitterMs);
+
+    return Math.min(base + jitter, this.maxRetryDelayMs);
+  }
+
+  private extractRetryAfterSeconds(error: unknown): number | undefined {
+    if (!error || typeof error !== 'object') {
+      return undefined;
+    }
+
+    const candidate = error as {
+      headers?: Record<string, unknown>;
+      response?: { headers?: Record<string, unknown> };
+    };
+
+    const value =
+      candidate.headers?.['retry-after'] ??
+      candidate.headers?.['Retry-After'] ??
+      candidate.response?.headers?.['retry-after'] ??
+      candidate.response?.headers?.['Retry-After'];
+
+    if (value === undefined) {
+      return undefined;
+    }
+
+    const seconds = Number(value);
+
+    return Number.isFinite(seconds) && seconds >= 0 ? seconds : undefined;
+  }
+
+  protected async wait(delayMs: number): Promise<void> {
     await new Promise((resolve) => setTimeout(resolve, delayMs));
   }
 
